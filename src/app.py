@@ -3,7 +3,17 @@ from jose import jwt, JWTError
 from fastapi import FastAPI, Header, HTTPException, Depends, Request, Response, Cookie
 from fastapi.responses import RedirectResponse, JSONResponse
 from contextlib import asynccontextmanager
-from pydantic import BaseModel, TypeAdapter, Field, field_validator, model_validator, StringConstraints, ConfigDict
+from pydantic import (
+BaseModel, 
+TypeAdapter,
+Field, 
+field_validator, 
+model_validator, 
+StringConstraints, 
+ConfigDict,
+SecretStr,
+ValidationError
+)
 from typing import Annotated
 import os, time, uuid, asyncpg, asyncio
 from dotenv import load_dotenv
@@ -34,8 +44,6 @@ async def lifespan(app: FastAPI):
     await db.pool.close()
 
 app = FastAPI(lifespan=lifespan)
-
-@app.exception_handler(C)
 
 @app.exception_handler(ValueError)
 async def value_error_handler(request: Request, exc: ValueError):
@@ -131,7 +139,6 @@ async def rate_limiter(request: Request, call_next,):
     except (ClosingError, ConnectionError, TimeoutError):
         return JSONResponse(520, {"detail": "API Unavailable."})
 
-
     requests_count = results[0]
 
     if requests_count >= 60:
@@ -148,30 +155,43 @@ RLS WILL HANDLE ALL THE SELECTS, YOU DONT HAVE TO WRITE ANY WHERE CLAUSES!
 
 
 class UserSignup(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        validate_assignment= True
+        )
+
     username: str
-    password: Annotated[str, StringConstraints(min_length=10)]
+    password: Annotated[SecretStr, Field(min_length=10)]
+    confirm_password : Annotated[SecretStr, Field(min_length=10)]
     token: uuid.UUID
+
+    @field_validator("password", "confirm_password", mode="after")
+    @classmethod
+    def validate_password(cls, pwd : str) -> str :
+        if not any(c.is_alpha for c in pwd.get_secret_value()):
+            raise ValidationError
+        
+        if not any(c.upper for c in pwd.get_secret_value()):
+            raise ValidationError
+
+        if not any(c.lower for c in pwd.get_secret_value()):
+            raise ValidationError
+        
+        if not any(c.is_num for c in pwd.get_secret_value()):
+            raise ValidationError
+        
+    @model_validator(mode="after")
+    def password_and_confirm_password_match(self) -> "UserSignup":
+        if self.password != self.confirm_password:
+            raise HTTPException(status_code=404, detail="password and confirm password do not match")
+        return 
+
 
 # first time sign in function
 @app.post("/signup")
 async def signup(user: UserSignup):
 
-    # checks is atleast one character an alpha? 
-    # any returns true if atleast one of the items are true   
-    if not any(c.is_alpha for c in user.password):
-        return JSONResponse(status_code=400, content={"detail": "Password should have a letter"})
-
-    if not any(c.upper for c in user.password):
-        return JSONResponse(status_code=400, content={"detail": "Password should have an uppercase character"})
-
-    if not any(c.lower for c in user.password):
-        return JSONResponse(status_code=400, content={"detail": "Password should have an uppercase character"})
-
-    if not any(c.is_num for c in user.password):
-        return JSONResponse(status_code=400, content={"detail": "Password should have a number"})
-
-    password_hash = pwd_hash.hash(user.password)
+    password_hash = pwd_hash.hash(user.password.get_secret_value())
 
     """
     Function Params:
@@ -194,7 +214,11 @@ async def signup(user: UserSignup):
 class UserLogin(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     username: str
-    password: str
+    password: Annotated[SecretStr, Field(min_length=10)]
+
+    model_config = ConfigDict(
+        validate_assignment= True
+        )
 
 @app.post("/login")
 async def login(user: UserLogin, response: Response):
@@ -208,14 +232,12 @@ async def login(user: UserLogin, response: Response):
     #     raise HTTPException('user does not exist.')
     
     if len(row) != 1:
-        return JSONResponse(
-            {"message": "account not found maybe try signing up first"}, 400
-        )
+        raise HTTPException(status_code=404, detail="account not found, sign up first.")
     
     user_id: uuid.UUID = row[0]["r_id"]
     password_hash: str = row[0]["r_password_hash"]
 
-    if not pwd_hash.verify(user.password, password_hash):
+    if not pwd_hash.verify(user.password,get_secret_value(), password_hash):
         return JSONResponse(
             {"message": "wrong password"}, 400
         )
@@ -245,7 +267,7 @@ async def login(user: UserLogin, response: Response):
 async def show_roles(role_selection_cookie: str = Cookie(None)):
     
     if role_selection_cookie is None:
-        return JSONResponse(status_code=400, content={"detail":"not logged in"})
+        raise HTTPException(status_code=404, detail="not logged in")
     
     decoded_token = jwt.decode(role_selection_cookie, jwt_key, algorithms=["HS256"])
 
@@ -272,6 +294,9 @@ class e_user_roles(str, Enum):
     customer = "customer"
     
 class Roles(BaseModel):
+    model_config = ConfigDict(
+            validate_assignment= True
+    )
     role: e_user_roles
 
 @app.post("/role_select")
@@ -279,10 +304,8 @@ async def role_select(r: Roles,
 response: Response, role_selection_cookie: str = Cookie(None)):  
     
     if role_selection_cookie is None:
-        return JSONResponse(
-            {"message": "not logged in"}, 400
-        )    
-    
+        raise HTTPException(status_code=404, detail="not logged in.")
+
     decoded_token = jwt.decode(role_selection_cookie, jwt_key, algorithms=["HS256"])
 
     """
@@ -302,10 +325,8 @@ response: Response, role_selection_cookie: str = Cookie(None)):
     )
     
     if len(row) != 1:
-        return JSONResponse({
-            "message": "unauthorised"
-        }, 400)
-    
+        raise HTTPException(status_code=404, detail="unauthorised.")
+        
     expiry_duration = row[0][0]
     expiry_time = datetime.utcnow() + timedelta(hours=expiry_duration)
 
@@ -330,7 +351,10 @@ response: Response, role_selection_cookie: str = Cookie(None)):
     
 
 class PayloadApp(StripStringsMixin, BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        validate_assignment =True
+    )
     id: uuid.UUID
     username: str
     exp: datetime
@@ -340,10 +364,8 @@ class PayloadApp(StripStringsMixin, BaseModel):
 async def verify_user(session_cookie:str = Cookie(None)):
 
     if session_cookie is None:
-        return JSONResponse({
-            "message": "user is not logged in"
-        }, 400)
-    
+        raise HTTPException(status_code=404, detail="user is not logged in.")
+
     payload = jwt.decode(session_cookie, jwt_key, algorithms=["HS256"])
 
     payload = PayloadApp.model_validate(payload)
@@ -351,6 +373,10 @@ async def verify_user(session_cookie:str = Cookie(None)):
     return payload
 
 class LoanRequest(BaseModel):
+    model_config = ConfigDict(
+            validate_assignment= True
+    )
+    
     amount : Decimal = Field(
         ge=Decimal('10000.00'),
         le=Decimal('1000000.00')
@@ -361,10 +387,8 @@ async def loan_request(amount: LoanRequest,
 user = Depends(verify_user)):
 
     if user.role != e_user_roles.customer:
-        return JSONResponse({
-            "message": "user is not authorised for this action"
-        }, 400)
-    
+        raise HTTPException(status_code=404, detail="unauthorised")
+
     """
     Function Params:
     PROCEDURE request_loan( 
@@ -381,10 +405,8 @@ user = Depends(verify_user)):
 @app.get("/view_loan_payments_history")
 async def view_loan_payments(user = Depends(verify_user)):
     if user.role != e_user_roles.customer:
-        return JSONResponse({
-            "message": "user is not authorised for this action"
-        }, 400)
-    
+        raise HTTPException(status_code=404, detail="unauthorised")
+
     payments = await db.fetch(
     """
     SELECT loan_id, amount_paid, paid_at FROM loan_payments
@@ -394,15 +416,11 @@ async def view_loan_payments(user = Depends(verify_user)):
 
     return payments
   
-
-
 @app.get("/view_loans_and_payments")
 async def view_loan_payments(user = Depends(verify_user)):
     if user.role != e_user_roles.customer:
-        return JSONResponse({
-            "message": "user is not authorised for this action"
-        }, 400)
-    
+        raise HTTPException(status_code=404, detail="unauthorised.")
+
     loans, payments = await asyncio.gather (
     db.fetch(
     """
@@ -426,6 +444,10 @@ class e_account_type(str, Enum):
     saving = "saving"
 
 class loanPayment(BaseModel):
+    model_config = ConfigDict(
+            validate_assignment= True
+    )
+    
     amount : Decimal = Field(
         ge=Decimal('50.00'),
         le=Decimal('1000000.00')
@@ -480,6 +502,10 @@ async def account_info(user = Depends(verify_user)):
     return user_bank_account_rows
 
 class sendMoney(BaseModel):
+    model_config = ConfigDict(
+        validate_assignment= True
+    )
+
     sender_account_type: e_account_type
     receiver_account_number: uuid.UUID
     amount : Decimal = Field(
@@ -526,7 +552,7 @@ user = Depends(verify_user)):
     p_amount DECIMAL(9,2))  
     """
 
-    response = await db.fetch(
+    response = await db.fetch_dict(
         "CALL send_money($1, $2, $3, $4, NULL)",
         info.sender_account_type, 
         info.receiver_account_number, 
@@ -553,6 +579,9 @@ raiden_vs_armstrong = """
         """
 
 class depositMoney(StripStringsMixin, BaseModel):
+    model_config = ConfigDict(
+        validate_assignment= True
+    )
     account_number: uuid.UUID
     customer_id: uuid.UUID
     amount : Decimal = Field(
@@ -594,7 +623,10 @@ user = Depends(verify_user)):
     # return RedirectResponse(url="/account_info", status_code=303)
 
 class withdrawMoney(StripStringsMixin,BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        validate_assignment=True
+        )
 
     account_number : uuid.UUID
     customer_id: uuid.UUID
@@ -656,6 +688,9 @@ async def view_user_info(user = Depends(verify_user)):
     return rows
 
 class RoleRequest(BaseModel):
+    model_config = ConfigDict(
+        validate_assignment= True
+    )
     user_id : UUID
     role: e_user_roles
 
